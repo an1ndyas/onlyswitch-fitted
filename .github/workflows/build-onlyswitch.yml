@@ -1,0 +1,309 @@
+# OnlySwitch 3.9.2: panel only as tall as its rows of toggles, Low Power Mode asks for
+# an administrator password, and in-app updates are off.
+# GitHub's Apple silicon machine builds it; the app also runs on Intel Macs.
+name: Build OnlySwitch with fitted panel
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Get the OnlySwitch source
+        uses: actions/checkout@v4
+        with:
+          repository: jacklandrin/OnlySwitch
+          ref: release_3.9.2
+
+      - name: Apply the changes
+        run: |
+          cat > "$RUNNER_TEMP/panel-height.patch" <<'END_OF_PATCH'
+          diff --git a/Modules/Sources/AppFeature/EverySwitch/LowPowerModeSwitch.swift b/Modules/Sources/AppFeature/EverySwitch/LowPowerModeSwitch.swift
+          index b0470a74..796b8d21 100644
+          --- a/Modules/Sources/AppFeature/EverySwitch/LowPowerModeSwitch.swift
+          +++ b/Modules/Sources/AppFeature/EverySwitch/LowPowerModeSwitch.swift
+          @@ -33,23 +33,15 @@ final class LowPowerModeSwitch: SwitchProvider, @unchecked Sendable {
+
+               @MainActor
+               func currentInfo() async -> String {
+          -        switch await client.status() {
+          -        case .enabled:
+          -            return "Privileged access enabled".localized()
+          -        case .notInstalled:
+          -            return "One-time authorization required".localized()
+          -        case .requiresApproval:
+          -            return "Approve privileged access in System Settings".localized()
+          -        case .disabled:
+          -            return "Privileged access disabled".localized()
+          -        case .unavailable:
+          -            return "Privileged helper unavailable".localized()
+          -        }
+          +        ""
+               }
+
+               @MainActor
+               func operateSwitch(isOn: Bool) async throws {
+          -        try await client.perform(.lowPowerMode, isOn)
+          +        // Custom build: the root helper only accepts the developer's own signature,
+          +        // so macOS asks for an administrator password instead.
+          +        _ = try await "pmset -a lowpowermode \(isOn ? 1 : 0)"
+          +            .runAppleScript(isShellCMD: true, with: true)
+               }
+
+               @MainActor
+          diff --git a/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlView.swift b/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlView.swift
+          index 6242b017..a989cbbf 100644
+          --- a/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlView.swift
+          +++ b/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlView.swift
+          @@ -28,6 +28,10 @@ import Utilities
+
+           struct OnlyControlView: View {
+               let store: StoreOf<OnlyControlReducer>
+          +    let onPanelHeightChange: (CGFloat) -> Void
+          +    @State private var contentHeight: CGFloat = 0
+          +    @State private var sectionBarHeight: CGFloat = 0
+          +    @State private var footerHeight: CGFloat = 0
+               @ObservedObject private var radio = RadioStationSwitch.shared.radio
+               @ObservedObject private var authenticatorStore = AuthenticatorStore.shared
+               @ObservedObject private var soundMixerVM = SoundMixerVM.shared
+          @@ -48,8 +52,9 @@ struct OnlyControlView: View {
+               @AppStorage(UserDefaults.Key.showBrowserTab) private var showBrowserTab = true
+               @AppStorage(UserDefaults.Key.tabOrder) private var tabOrder = ""
+
+          -    init(store: StoreOf<OnlyControlReducer>) {
+          +    init(store: StoreOf<OnlyControlReducer>, onPanelHeightChange: @escaping (CGFloat) -> Void = { _ in }) {
+                   self.store = store
+          +        self.onPanelHeightChange = onPanelHeightChange
+                   _aphroditeStore = State(initialValue: Store(initialState: .init()) { AphroditeReducer() })
+               }
+
+          @@ -75,10 +80,12 @@ struct OnlyControlView: View {
+                                   .padding(.horizontal, 20)
+                                   .padding(.top, 8)
+                                   .padding(.bottom, 4)
+          +                        .background(heightReader(OnlyControlSectionBarHeightKey.self))
+                               }
+
+                               ScrollView {
+                                   sectionContent
+          +                            .background(heightReader(OnlyControlContentHeightKey.self))
+                               }
+                               .frame(maxHeight: .infinity)
+                               .background(GeometryReader { proxy in
+          @@ -93,6 +100,7 @@ struct OnlyControlView: View {
+                               } else if store.selectedSection != .aphrodite {
+                                   footer
+                                       .fixedSize(horizontal: false, vertical: true)
+          +                            .background(heightReader(OnlyControlFooterHeightKey.self))
+                               }
+                           }
+                           .animation(.snappy, value: isEditingControls)
+          @@ -101,7 +109,7 @@ struct OnlyControlView: View {
+                       .blur(radius: store.blurRadius)
+                       .opacity(store.opacity)
+                       .animation(.interactiveSpring(duration: 0.5), value: store.blurRadius)
+          -            .frame(width: 800, height: 600)
+          +            .frame(width: 800, height: panelHeight)
+                       .ignoresSafeArea()
+                       .padding(10)
+                       .task {
+          @@ -118,6 +126,26 @@ struct OnlyControlView: View {
+                       .onPreferenceChange(OnlyControlSectionViewportHeightKey.self) { height in
+                           sectionViewportHeight = height.isFinite && height > 0 ? height : nil
+                       }
+          +            .onPreferenceChange(OnlyControlContentHeightKey.self) { contentHeight = $0 }
+          +            .onPreferenceChange(OnlyControlSectionBarHeightKey.self) { sectionBarHeight = $0 }
+          +            .onPreferenceChange(OnlyControlFooterHeightKey.self) { footerHeight = $0 }
+          +            .onChange(of: panelHeight, initial: true) { _, height in
+          +                onPanelHeightChange(height)
+          +            }
+          +        }
+          +    }
+          +
+          +    /// The Controls page is as tall as its rows of toggles. Edit mode and the other tabs keep the full height.
+          +    private var panelHeight: CGFloat {
+          +        let maximum: CGFloat = 600
+          +        guard store.selectedSection == .controls, !isEditingControls, contentHeight > 0 else { return maximum }
+          +        let barHeight = SectionBar.shouldShowBar(for: sections) ? sectionBarHeight : 0
+          +        return min(max((barHeight + contentHeight + footerHeight).rounded(.up), 240), maximum)
+          +    }
+          +
+          +    private func heightReader<Key: PreferenceKey>(_ key: Key.Type) -> some View where Key.Value == CGFloat {
+          +        GeometryReader { proxy in
+          +            Color.clear.preference(key: key, value: proxy.size.height)
+                   }
+               }
+
+          @@ -289,3 +317,18 @@ private struct OnlyControlSectionViewportHeightKey: PreferenceKey {
+               static let defaultValue: CGFloat = 0
+               static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+           }
+          +
+          +private struct OnlyControlContentHeightKey: PreferenceKey {
+          +    static let defaultValue: CGFloat = 0
+          +    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+          +}
+          +
+          +private struct OnlyControlSectionBarHeightKey: PreferenceKey {
+          +    static let defaultValue: CGFloat = 0
+          +    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+          +}
+          +
+          +private struct OnlyControlFooterHeightKey: PreferenceKey {
+          +    static let defaultValue: CGFloat = 0
+          +    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+          +}
+          diff --git a/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlWindow.swift b/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlWindow.swift
+          index 73c0e0e1..873eafe6 100644
+          --- a/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlWindow.swift
+          +++ b/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlWindow.swift
+          @@ -11,7 +11,10 @@ import SwiftUI
+           final class OnlyControlWindow: NSWindow, NSWindowDelegate {
+               static let shared = OnlyControlWindow()
+
+          -    private static let contentSize = NSSize(width: 820, height: 620)
+          +    private static let width: CGFloat = 820
+          +    /// Space the SwiftUI view leaves around the 800-wide panel, top and bottom together.
+          +    private static let verticalPadding: CGFloat = 20
+          +    private var fittedSize = NSSize(width: OnlyControlWindow.width, height: 620)
+               private static let frameAutosaveName = "OnlyControlWindow"
+
+               private(set) var isShowing = false
+          @@ -53,8 +56,15 @@ final class OnlyControlWindow: NSWindow, NSWindowDelegate {
+               }
+
+               private func setupWindow() {
+          -        let view = OnlyControlHostingView(rootView: OnlyControlView(store: onlyControlStore))
+          -        setContentSize(Self.contentSize)
+          +        let view = OnlyControlHostingView(
+          +            rootView: OnlyControlView(store: onlyControlStore) { [weak self] height in
+          +                // Resize on the next main actor turn, outside SwiftUI's layout.
+          +                Task { @MainActor in self?.resize(toPanelHeight: height) }
+          +            }
+          +        )
+          +        // The window is sized here, not by the hosting view.
+          +        view.sizingOptions = []
+          +        setContentSize(fittedSize)
+                   view.frame = contentRect(forFrameRect: frame)
+                   view.canDrawSubviewsIntoLayer = true
+                   contentView = view
+          @@ -125,7 +135,7 @@ final class OnlyControlWindow: NSWindow, NSWindowDelegate {
+
+               private func restoreFrame() {
+                   let restoredSavedFrame = setFrameUsingName(Self.frameAutosaveName)
+          -        setContentSize(Self.contentSize)
+          +        applyFittedSize()
+                   guard let screen = screenContainingWindow ?? NSScreen.main else {
+                       center()
+                       setFrameAutosaveName(Self.frameAutosaveName)
+          @@ -141,6 +151,25 @@ final class OnlyControlWindow: NSWindow, NSWindowDelegate {
+                   setFrameAutosaveName(Self.frameAutosaveName)
+               }
+
+          +    private func resize(toPanelHeight height: CGFloat) {
+          +        let newHeight = height + Self.verticalPadding
+          +        guard abs(newHeight - fittedSize.height) > 0.5 else { return }
+          +        fittedSize.height = newHeight
+          +        applyFittedSize()
+          +    }
+          +
+          +    /// Keeps the top edge in place, so the panel grows and shrinks downwards.
+          +    private func applyFittedSize() {
+          +        var newFrame = frame
+          +        newFrame.origin.y = frame.maxY - fittedSize.height
+          +        newFrame.size = fittedSize
+          +        if let visibleFrame = screenContainingWindow?.visibleFrame {
+          +            newFrame.origin.y = max(newFrame.origin.y, visibleFrame.minY)
+          +        }
+          +        setFrame(newFrame, display: true)
+          +        invalidateShadow()
+          +    }
+          +
+               private var screenContainingWindow: NSScreen? {
+                   NSScreen.screens.first { $0.visibleFrame.intersects(frame) }
+               }
+          diff --git a/Modules/Sources/AppFeature/Utilities/Updater.swift b/Modules/Sources/AppFeature/Utilities/Updater.swift
+          index 4ec947a1..72611abc 100644
+          --- a/Modules/Sources/AppFeature/Utilities/Updater.swift
+          +++ b/Modules/Sources/AppFeature/Utilities/Updater.swift
+          @@ -47,7 +47,7 @@ final class Updater {
+
+               private init() {
+                   updaterController = SPUStandardUpdaterController(
+          -            startingUpdater: true,
+          +            startingUpdater: false,
+                       updaterDelegate: delegate,
+                       userDriverDelegate: nil
+                   )
+          @@ -64,35 +64,16 @@ final class Updater {
+               }
+
+               func showUpdateWindow() {
+          -        // Sparkle ignores `checkForUpdates` while a probe session runs; show it once the probe ends.
+          -        guard probeContinuations.isEmpty else {
+          -            showWindowAfterProbe = true
+          -            return
+          +        // Custom build: installing an official update would undo the changes.
+          +        if let url = URL(string: "https://github.com/jacklandrin/OnlySwitch/releases") {
+          +            NSWorkspace.shared.open(url)
+                   }
+          -        NSApp.activate(ignoringOtherApps: true)
+          -        updaterController.checkForUpdates(nil)
+               }
+
+               /// Silently checks the appcast without showing any UI. Skipped builds are not reported.
+               func probeForUpdate() async -> UpdateProbeResult {
+          -        let updater = updaterController.updater
+          -        if probeContinuations.isEmpty {
+          -            // Sparkle silently ignores the request when the updater failed to start or is busy.
+          -            guard updater.canCheckForUpdates else {
+          -                return updater.sessionInProgress ? .busy : .failed
+          -            }
+          -        }
+          -        return await withCheckedContinuation { continuation in
+          -            probeContinuations.append(continuation)
+          -            guard probeContinuations.count == 1 else { return }
+          -            updater.checkForUpdateInformation()
+          -            probeTimeoutTask = Task { [weak self] in
+          -                try? await Task.sleep(for: Self.probeTimeout)
+          -                guard !Task.isCancelled else { return }
+          -                Logger.app.error("Update check timed out")
+          -                self?.finishProbe(with: .failed)
+          -            }
+          -        }
+          +        // Custom build: never report an update to install.
+          +        .failed
+               }
+
+               private func finishProbe(with result: UpdateProbeResult) {
+          END_OF_PATCH
+          git apply --verbose "$RUNNER_TEMP/panel-height.patch"
+
+      - name: Build (Intel and Apple silicon)
+        run: |
+          xcodebuild -version
+          xcodebuild -project OnlySwitch.xcodeproj -scheme OnlySwitch -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath build \
+            -skipMacroValidation -skipPackagePluginValidation \
+            ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
+
+      - name: Sign for personal use and zip
+        run: |
+          app=build/Build/Products/Release/OnlySwitch.app
+          lipo "$app/Contents/MacOS/OnlySwitch" -verify_arch x86_64
+          # Keep the official app's shared settings folder (language, custom items).
+          for bundle in "$app" "$app"/Contents/PlugIns/*.appex; do
+            /usr/libexec/PlistBuddy -c "Set :AppIdentifierPrefix B22726TNGH." "$bundle/Contents/Info.plist"
+          done
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --keepParent "$app" OnlySwitch-fitted.zip
+
+      - name: Offer the app for download
+        uses: actions/upload-artifact@v4
+        with:
+          name: OnlySwitch-fitted
+          path: OnlySwitch-fitted.zip
