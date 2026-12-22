@@ -1,6 +1,7 @@
 # OnlySwitch 3.9.2: panel only as tall as its rows of toggles, Low Power Mode asks for
 # an administrator password, and in-app updates are off.
 # Signed ad hoc with the Hardened Runtime; data lives in the app's own folder.
+# Debugging symbols are removed before signing.
 # GitHub's Apple silicon machine builds it; the app also runs on Intel Macs.
 name: Build OnlySwitch with fitted panel
 
@@ -363,6 +364,17 @@ jobs:
           </dict></plist>
           END_SANDBOX
 
+          # Remove the debugging symbols, as a release package does. This has to happen
+          # before signing, because it changes the programs.
+          for binary in "$app/Contents/MacOS/OnlySwitch" \
+                        "$app/Contents/MacOS/OnlySwitchPrivilegedHelper" \
+                        "$app"/Contents/PlugIns/*.appex/Contents/MacOS/* \
+                        "$app/Contents/Library/LoginItems/LaunchAtLoginHelper.app/Contents/MacOS/LaunchAtLoginHelper"; do
+            before=$(stat -f %z "$binary")
+            xcrun strip -S -x "$binary"
+            echo "STRIPPED ${binary##*/}: $before -> $(stat -f %z "$binary") bytes"
+          done
+
           # Inside out, every piece with the Hardened Runtime.
           sign() { codesign --force --options runtime --sign - "$@"; }
           sparkle="$app/Contents/Frameworks/Sparkle.framework"
@@ -381,6 +393,10 @@ jobs:
 
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -d --verbose=2 --entitlements - "$app"
+          # The official 3.9.2 is about 85 MB; stop if the symbols are still in.
+          size=$(find "$app" -type f -exec stat -f %z {} + | awk '{s+=$1} END {print s}')
+          echo "APP SIZE: $size bytes"
+          test "$size" -lt 110000000
           ditto -c -k --keepParent "$app" OnlySwitch-fitted.zip
 
       - name: Check that the signed app starts
