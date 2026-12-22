@@ -1,5 +1,6 @@
 # OnlySwitch 3.9.2: panel only as tall as its rows of toggles, Low Power Mode asks for
 # an administrator password, and in-app updates are off.
+# Signed ad hoc with the Hardened Runtime; data lives in the app's own folder.
 # GitHub's Apple silicon machine builds it; the app also runs on Intel Macs.
 name: Build OnlySwitch with fitted panel
 
@@ -27,7 +28,7 @@ jobs:
           --- a/Modules/Sources/AppFeature/EverySwitch/LowPowerModeSwitch.swift
           +++ b/Modules/Sources/AppFeature/EverySwitch/LowPowerModeSwitch.swift
           @@ -33,23 +33,15 @@ final class LowPowerModeSwitch: SwitchProvider, @unchecked Sendable {
-
+           
                @MainActor
                func currentInfo() async -> String {
           -        switch await client.status() {
@@ -44,7 +45,7 @@ jobs:
           -        }
           +        ""
                }
-
+           
                @MainActor
                func operateSwitch(isOn: Bool) async throws {
           -        try await client.perform(.lowPowerMode, isOn)
@@ -53,14 +54,30 @@ jobs:
           +        _ = try await "pmset -a lowpowermode \(isOn ? 1 : 0)"
           +            .runAppleScript(isShellCMD: true, with: true)
                }
-
+           
                @MainActor
+          diff --git a/Modules/Sources/AppFeature/EverySwitch/RadioStationSwitch.swift b/Modules/Sources/AppFeature/EverySwitch/RadioStationSwitch.swift
+          index 7ee446e7..c66d0dd2 100644
+          --- a/Modules/Sources/AppFeature/EverySwitch/RadioStationSwitch.swift
+          +++ b/Modules/Sources/AppFeature/EverySwitch/RadioStationSwitch.swift
+          @@ -63,9 +63,9 @@ final class RadioStationSwitch:SwitchProvider, @unchecked Sendable {
+           //            managedObjectContext?.delete(station)
+           //            PersistenceController.shared.saveContext()
+           //        }
+          -        let hasRun = UserDefaults.standard.bool(forKey: UserDefaults.Key.hasRunRadio)
+          +        let hasRun = UserDefaults.standard.bool(forKey: "hasRunRadioFittedKey")
+                   if !hasRun {
+          -            UserDefaults.standard.set(true, forKey: UserDefaults.Key.hasRunRadio)
+          +            UserDefaults.standard.set(true, forKey: "hasRunRadioFittedKey")
+                       UserDefaults.standard.synchronize()
+                   }
+                   return !hasRun
           diff --git a/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlView.swift b/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlView.swift
           index 6242b017..a989cbbf 100644
           --- a/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlView.swift
           +++ b/Modules/Sources/AppFeature/Features/OnlyControl/OnlyControlView.swift
           @@ -28,6 +28,10 @@ import Utilities
-
+           
            struct OnlyControlView: View {
                let store: StoreOf<OnlyControlReducer>
           +    let onPanelHeightChange: (CGFloat) -> Void
@@ -73,21 +90,21 @@ jobs:
           @@ -48,8 +52,9 @@ struct OnlyControlView: View {
                @AppStorage(UserDefaults.Key.showBrowserTab) private var showBrowserTab = true
                @AppStorage(UserDefaults.Key.tabOrder) private var tabOrder = ""
-
+           
           -    init(store: StoreOf<OnlyControlReducer>) {
           +    init(store: StoreOf<OnlyControlReducer>, onPanelHeightChange: @escaping (CGFloat) -> Void = { _ in }) {
                    self.store = store
           +        self.onPanelHeightChange = onPanelHeightChange
                    _aphroditeStore = State(initialValue: Store(initialState: .init()) { AphroditeReducer() })
                }
-
+           
           @@ -75,10 +80,12 @@ struct OnlyControlView: View {
                                    .padding(.horizontal, 20)
                                    .padding(.top, 8)
                                    .padding(.bottom, 4)
           +                        .background(heightReader(OnlyControlSectionBarHeightKey.self))
                                }
-
+           
                                ScrollView {
                                    sectionContent
           +                            .background(heightReader(OnlyControlContentHeightKey.self))
@@ -137,7 +154,7 @@ jobs:
           +            Color.clear.preference(key: key, value: proxy.size.height)
                    }
                }
-
+           
           @@ -289,3 +317,18 @@ private struct OnlyControlSectionViewportHeightKey: PreferenceKey {
                static let defaultValue: CGFloat = 0
                static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
@@ -164,18 +181,18 @@ jobs:
           @@ -11,7 +11,10 @@ import SwiftUI
            final class OnlyControlWindow: NSWindow, NSWindowDelegate {
                static let shared = OnlyControlWindow()
-
+           
           -    private static let contentSize = NSSize(width: 820, height: 620)
           +    private static let width: CGFloat = 820
           +    /// Space the SwiftUI view leaves around the 800-wide panel, top and bottom together.
           +    private static let verticalPadding: CGFloat = 20
           +    private var fittedSize = NSSize(width: OnlyControlWindow.width, height: 620)
                private static let frameAutosaveName = "OnlyControlWindow"
-
+           
                private(set) var isShowing = false
           @@ -53,8 +56,15 @@ final class OnlyControlWindow: NSWindow, NSWindowDelegate {
                }
-
+           
                private func setupWindow() {
           -        let view = OnlyControlHostingView(rootView: OnlyControlView(store: onlyControlStore))
           -        setContentSize(Self.contentSize)
@@ -192,7 +209,7 @@ jobs:
                    view.canDrawSubviewsIntoLayer = true
                    contentView = view
           @@ -125,7 +135,7 @@ final class OnlyControlWindow: NSWindow, NSWindowDelegate {
-
+           
                private func restoreFrame() {
                    let restoredSavedFrame = setFrameUsingName(Self.frameAutosaveName)
           -        setContentSize(Self.contentSize)
@@ -203,7 +220,7 @@ jobs:
           @@ -141,6 +151,25 @@ final class OnlyControlWindow: NSWindow, NSWindowDelegate {
                    setFrameAutosaveName(Self.frameAutosaveName)
                }
-
+           
           +    private func resize(toPanelHeight height: CGFloat) {
           +        let newHeight = height + Self.verticalPadding
           +        guard abs(newHeight - fittedSize.height) > 0.5 else { return }
@@ -231,7 +248,7 @@ jobs:
           --- a/Modules/Sources/AppFeature/Utilities/Updater.swift
           +++ b/Modules/Sources/AppFeature/Utilities/Updater.swift
           @@ -47,7 +47,7 @@ final class Updater {
-
+           
                private init() {
                    updaterController = SPUStandardUpdaterController(
           -            startingUpdater: true,
@@ -241,7 +258,7 @@ jobs:
                    )
           @@ -64,35 +64,16 @@ final class Updater {
                }
-
+           
                func showUpdateWindow() {
           -        // Sparkle ignores `checkForUpdates` while a probe session runs; show it once the probe ends.
           -        guard probeContinuations.isEmpty else {
@@ -254,7 +271,7 @@ jobs:
           -        NSApp.activate(ignoringOtherApps: true)
           -        updaterController.checkForUpdates(nil)
                }
-
+           
                /// Silently checks the appcast without showing any UI. Skipped builds are not reported.
                func probeForUpdate() async -> UpdateProbeResult {
           -        let updater = updaterController.updater
@@ -278,8 +295,33 @@ jobs:
           +        // Custom build: never report an update to install.
           +        .failed
                }
-
+           
                private func finishProbe(with result: UpdateProbeResult) {
+          diff --git a/Modules/Sources/OnlySwitchPersistence/Persistence.swift b/Modules/Sources/OnlySwitchPersistence/Persistence.swift
+          index f58c31f9..66f8a74b 100644
+          --- a/Modules/Sources/OnlySwitchPersistence/Persistence.swift
+          +++ b/Modules/Sources/OnlySwitchPersistence/Persistence.swift
+          @@ -45,10 +45,16 @@ public struct PersistenceController: Sendable {
+                       description = NSPersistentStoreDescription()
+                       description.type = NSInMemoryStoreType
+                   } else {
+          -            let appGroup = "\(Bundle.appIdentifier)OnlySwitch.shared"
+          -            guard let sharedURL = storeURL ?? FileManager.default
+          -                .containerURL(forSecurityApplicationGroupIdentifier: appGroup)?
+          -                .appendingPathComponent("onlyswitch.sqlite") else {
+          +            // Custom build: keep the store in this app's own folder. The official
+          +            // app's group container needs the developer's signature, and macOS asks
+          +            // for permission at every launch without it.
+          +            let dataDirectory = FileManager.default
+          +                .urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+          +                .appendingPathComponent("OnlySwitch-fitted", isDirectory: true)
+          +            if let dataDirectory {
+          +                try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+          +            }
+          +            guard let sharedURL = storeURL ?? dataDirectory?.appendingPathComponent("onlyswitch.sqlite") else {
+                           container.persistentStoreDescriptions = []
+                           let error = NSError(
+                               domain: NSCocoaErrorDomain,
           END_OF_PATCH
           git apply --verbose "$RUNNER_TEMP/panel-height.patch"
 
@@ -295,12 +337,67 @@ jobs:
         run: |
           app=build/Build/Products/Release/OnlySwitch.app
           lipo "$app/Contents/MacOS/OnlySwitch" -verify_arch x86_64
-          # Keep the official app's shared settings folder (language, custom items).
+          # A settings file of its own, instead of the official app's shared group folder.
           for bundle in "$app" "$app"/Contents/PlugIns/*.appex; do
-            /usr/libexec/PlistBuddy -c "Set :AppIdentifierPrefix B22726TNGH." "$bundle/Contents/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :AppIdentifierPrefix fitted." "$bundle/Contents/Info.plist"
           done
-          codesign --force --deep --sign - "$app"
+
+          # What the official app declares, minus everything tied to the developer's
+          # certificate and minus the debugger right. Library validation has to be off:
+          # without a developer certificate the app could not load its own framework.
+          cat > "$RUNNER_TEMP/app.entitlements" <<'END_APP'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>com.apple.security.automation.apple-events</key><true/>
+            <key>com.apple.security.device.bluetooth</key><true/>
+            <key>com.apple.security.personal-information.photos-library</key><true/>
+            <key>com.apple.security.cs.disable-library-validation</key><true/>
+          </dict></plist>
+          END_APP
+          cat > "$RUNNER_TEMP/sandbox.entitlements" <<'END_SANDBOX'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>com.apple.security.app-sandbox</key><true/>
+          </dict></plist>
+          END_SANDBOX
+
+          # Inside out, every piece with the Hardened Runtime.
+          sign() { codesign --force --options runtime --sign - "$@"; }
+          sparkle="$app/Contents/Frameworks/Sparkle.framework"
+          for code in "$sparkle"/Versions/Current/XPCServices/*.xpc \
+                      "$sparkle"/Versions/Current/Updater.app \
+                      "$sparkle"/Versions/Current/Autoupdate; do
+            sign "$code"
+          done
+          sign "$sparkle"
+          sign "$app/Contents/MacOS/OnlySwitchPrivilegedHelper"
+          sign --entitlements "$RUNNER_TEMP/sandbox.entitlements" "$app/Contents/Library/LoginItems/LaunchAtLoginHelper.app"
+          for appex in "$app"/Contents/PlugIns/*.appex; do
+            sign --entitlements "$RUNNER_TEMP/sandbox.entitlements" "$appex"
+          done
+          sign --entitlements "$RUNNER_TEMP/app.entitlements" "$app"
+
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -d --verbose=2 --entitlements - "$app"
           ditto -c -k --keepParent "$app" OnlySwitch-fitted.zip
+
+      - name: Check that the signed app starts
+        run: |
+          build/Build/Products/Release/OnlySwitch.app/Contents/MacOS/OnlySwitch > launch.log 2>&1 &
+          pid=$!
+          sleep 20
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "LAUNCH CHECK: still running after 20 seconds"
+            kill "$pid"
+          else
+            code=0; wait "$pid" || code=$?
+            echo "LAUNCH CHECK FAILED: exited with status $code"
+            tail -50 launch.log
+            exit 1
+          fi
+          ls "$HOME/Library/Application Support/OnlySwitch-fitted"
 
       - name: Offer the app for download
         uses: actions/upload-artifact@v4
